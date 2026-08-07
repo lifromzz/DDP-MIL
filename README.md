@@ -13,7 +13,6 @@ The model consumes precomputed patch embeddings. A feature-domain branch learns 
 - Optional gated bag attention in both branches.
 - Independent switches for the four bag/prototype paths.
 - Validation-only calibration of feature-frequency fusion weights.
-- Cross-validation support for TCGA-RCC, CPTAC, TCGA-BRCA, and TCGA-ESCA.
 - WSI bag-attention and prototype-attention visualization utilities.
 
 ## Method overview
