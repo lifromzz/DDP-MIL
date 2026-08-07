@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the associated paper when its bibliographic record is available."
+title: "DualBranchPrototypeMIL: Feature-Frequency Prototype Learning for Whole-Slide Image Classification"
+type: software
+authors:
+  - family-names: Li
+    given-names: Xiaoyu
+    email: hnulixy@hnu.edu.cn
+    affiliation: Hunan University
+  - family-names: Long
+    given-names: Bohong
+    email: 248212377@csu.edu.cn
+    affiliation: Central South University
+  - family-names: Luo
+    given-names: Jiadi
+    email: jiadiluo@csu.edu.cn
+    affiliation: Central South University
+  - family-names: Liang
+    given-names: Qingchun
+    email: 503079@csu.edu.cn
+    affiliation: Central South University
