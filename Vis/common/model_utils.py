@@ -45,6 +45,8 @@ def build_model_from_config(cfg: Dict[str, Any]) -> DualBranchPrototypeMIL:
             cfg.get("frequency_representation", "band_magnitude")
         ),
         num_frequency_bands=int(cfg.get("num_frequency_bands", 256)),
+        fusion_temperature=float(cfg.get("fusion_temp", 0.01)),
+        fusion_min_weight=float(cfg.get("fusion_min_weight", 0.01)),
         single_bag=True,
     )
 
