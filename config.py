@@ -1,4 +1,4 @@
-"""Dataset definitions and portable path resolution."""
+"""Dataset definitions and portable path resolution for DDP-MIL."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,13 +16,31 @@ FEATURE_DIMS = {
 DATASET_FEATURES = {
     "TCGA_RCC": ("ssl_BT_r50_level1_256", "prov_level1_256"),
     "CPTAC": ("ssl_BT_r50_level1_224", "prov_level1_256"),
+    "Camelyon16": ("ssl_BT_r50_level1_256", "prov_level1_256"),
+    "TCGA_NSCLC": ("ssl_BT_r50_level1_256", "prov_level1_256"),
     "TCGA_BRCA": ("ssl_DINO_p16_vit_level1_256", "prov_level1_256"),
     "TCGA_ESCA": ("ssl_DINO_p16_vit_level1_256", "prov_level1_256"),
 }
 
-NUM_CLASSES = {"TCGA_RCC": 3, "CPTAC": 3, "TCGA_BRCA": 2, "TCGA_ESCA": 2}
-NUM_SPLITS = {"TCGA_RCC": 4, "CPTAC": 4, "TCGA_BRCA": 5, "TCGA_ESCA": 5}
-KFOLD_DATASETS = {"TCGA_RCC", "CPTAC"}
+NUM_CLASSES = {
+    "TCGA_RCC": 3,
+    "CPTAC": 3,
+    "Camelyon16": 2,
+    "TCGA_NSCLC": 2,
+    "TCGA_BRCA": 2,
+    "TCGA_ESCA": 2,
+}
+
+NUM_SPLITS = {
+    "TCGA_RCC": 4,
+    "CPTAC": 4,
+    "Camelyon16": 5,
+    "TCGA_NSCLC": 5,
+    "TCGA_BRCA": 5,
+    "TCGA_ESCA": 5,
+}
+
+KFOLD_DATASETS = {"TCGA_RCC", "CPTAC", "Camelyon16", "TCGA_NSCLC"}
 
 
 @dataclass(frozen=True)

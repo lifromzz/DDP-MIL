@@ -1,21 +1,30 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite the associated paper when its bibliographic record is available."
-title: "DualBranchPrototypeMIL: Feature-Frequency Prototype Learning for Whole-Slide Image Classification"
+message: "If you use this software, please cite the associated paper."
+title: "DDP-MIL: Rethinking Representation Domains in Multiple Instance Learning for Whole-Slide Image Classification"
 type: software
+repository-code: "https://github.com/lifromzz/DDP-MIL"
 authors:
-  - family-names: Li
-    given-names: Xiaoyu
-    email: hnulixy@hnu.edu.cn
-    affiliation: Hunan University
   - family-names: Long
     given-names: Bohong
     email: 248212377@csu.edu.cn
     affiliation: Central South University
-  - family-names: Luo
-    given-names: Jiadi
-    email: jiadiluo@csu.edu.cn
+  - family-names: Zhou
+    given-names: Ying
+    email: fan_yingzhou@163.com
     affiliation: Central South University
+  - family-names: Li
+    given-names: Xiaoyu
+    email: hnulixy@hnu.edu.cn
+    affiliation: Hunan University
   - family-names: Liang
     given-names: Qingchun
     email: 503079@csu.edu.cn
+    affiliation: Central South University
+  - family-names: Wang
+    given-names: Xiaowei
+    email: wangxiaowei89@csu.edu.cn
+    affiliation: Central South University
+  - family-names: Li
+    given-names: Xiaohong
+    email: li1989@csu.edu.cn
     affiliation: Central South University

@@ -1,10 +1,23 @@
-"""Dual-branch feature/frequency prototype-token MIL."""
+"""Dual-Domain Prototype Multiple Instance Learning (DDP-MIL).
 
-from typing import Dict, List
+Implements dual-representation (feature and frequency) gated-attention and
+prototype-based MIL with unified four-pathway validation-calibrated linear
+decision fusion.
+"""
+
+from typing import Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
+
+
+PATHWAY_NAMES: Tuple[str, ...] = (
+    "feature_bag",
+    "feature_proto",
+    "frequency_bag",
+    "frequency_proto",
+)
 
 
 def segment_softmax(scores: Tensor, batch: Tensor) -> Tensor:
@@ -41,7 +54,7 @@ class GatedAttention(nn.Module):
 
 
 class PrototypeBranch(nn.Module):
-    """A complete prototype-token branch with independent parameters."""
+    """Representation-specific MIL learner with bag-attention and prototype pathways."""
 
     def __init__(
         self,
@@ -49,10 +62,10 @@ class PrototypeBranch(nn.Module):
         num_classes: int,
         embed_dim: int = 512,
         attention_dim: int = 128,
-        num_prototypes: int = 16,
+        num_prototypes: int = 8,
         prototype_temperature: float = 0.2,
-        prototype_topk_ratio: float = 0.15,
-        use_bag_attention: bool = False,
+        prototype_topk_ratio: float = 0.75,
+        use_bag_attention: bool = True,
         use_bag_branch: bool = True,
         use_prototype_branch: bool = True,
         single_bag: bool = True,
@@ -170,20 +183,29 @@ class PrototypeBranch(nn.Module):
                 prototype_tokens = torch.stack(tokens)
                 prototype_logits = torch.stack(proto_logits)
 
-        if self.use_bag_branch and self.use_prototype_branch:
-            branch_probs = (
-                torch.softmax(bag_logits, dim=-1)
-                + torch.softmax(prototype_logits, dim=-1)
-            ) / 2
-        elif self.use_bag_branch:
-            branch_probs = torch.softmax(bag_logits, dim=-1)
+        bag_probs = (
+            torch.softmax(bag_logits, dim=-1) if bag_logits is not None else None
+        )
+        proto_probs = (
+            torch.softmax(prototype_logits, dim=-1)
+            if prototype_logits is not None
+            else None
+        )
+
+        if bag_probs is not None and proto_probs is not None:
+            branch_probs = 0.5 * (bag_probs + proto_probs)
+        elif bag_probs is not None:
+            branch_probs = bag_probs
         else:
-            branch_probs = torch.softmax(prototype_logits, dim=-1)
+            assert proto_probs is not None
+            branch_probs = proto_probs
 
         return {
             "logits": torch.log(branch_probs.clamp_min(1e-8)),
             "bag_logits": bag_logits,
             "proto_logits": prototype_logits,
+            "bag_probs": bag_probs,
+            "proto_probs": proto_probs,
             "instance_features": h,
             "bag_features": bag_features,
             "bag_scores": bag_scores,
@@ -215,13 +237,12 @@ class PrototypeBranch(nn.Module):
 
 
 class FrequencyTransform(nn.Module):
-    """Non-invertible spectral view of each instance embedding.
+    """Instance-wise orthonormal rFFT spectral descriptor.
 
-    Feature files do not contain patch coordinates, so applying an FFT over the
-    unordered instance axis would be invalid. This transform instead computes a
-    power spectrum along each embedding vector, discards phase, and optionally
-    pools it into coarse frequency bands. The result is deliberately lossy and
-    therefore less likely to duplicate the feature branch.
+    Computes a one-sided log-power spectrum along each patch embedding's
+    feature dimension (preserving MIL bag permutation invariance), pools it
+    into F adaptive frequency bands with instance-wise normalization, and
+    appends total log mean-square feature energy.
     """
 
     def __init__(
@@ -280,22 +301,26 @@ class FrequencyTransform(nn.Module):
 
 
 class DualBranchPrototypeMIL(nn.Module):
+    """DDP-MIL with unified four-pathway validation-calibrated linear fusion."""
+
     def __init__(
         self,
         input_dim: int,
         num_classes: int,
         embed_dim: int = 512,
         attention_dim: int = 128,
-        num_prototypes: int = 16,
+        num_prototypes: int = 8,
         prototype_temperature: float = 0.2,
-        prototype_topk_ratio: float = 0.15,
-        use_bag_attention: bool = False,
+        prototype_topk_ratio: float = 0.75,
+        use_bag_attention: bool = True,
         use_feature_bag: bool = True,
         use_feature_proto: bool = True,
         use_frequency_bag: bool = True,
         use_frequency_proto: bool = True,
         frequency_representation: str = "band_magnitude",
         num_frequency_bands: int = 256,
+        fusion_temperature: float = 0.01,
+        fusion_min_weight: float = 0.01,
         single_bag: bool = True,
     ) -> None:
         super().__init__()
@@ -313,6 +338,8 @@ class DualBranchPrototypeMIL(nn.Module):
         self.use_frequency_proto = use_frequency_proto
         self.use_feature_branch = use_feature_branch
         self.use_frequency_branch = use_frequency_branch
+        self.fusion_temperature = fusion_temperature
+        self.fusion_min_weight = fusion_min_weight
         common = dict(
             num_classes=num_classes,
             embed_dim=embed_dim,
@@ -350,15 +377,29 @@ class DualBranchPrototypeMIL(nn.Module):
             if use_frequency_branch
             else None
         )
-        if use_feature_branch and use_frequency_branch:
-            init_weights = torch.tensor([0.5, 0.5])
-        elif use_feature_branch:
-            init_weights = torch.tensor([1.0, 0.0])
-        else:
-            init_weights = torch.tensor([0.0, 1.0])
-        self.register_buffer("branch_fusion_weights", init_weights)
+        mask = torch.tensor(
+            [
+                float(use_feature_bag),
+                float(use_feature_proto),
+                float(use_frequency_bag),
+                float(use_frequency_proto),
+            ],
+            dtype=torch.float32,
+        )
+        init_pathway_weights = mask / mask.sum()
+        self.register_buffer("pathway_fusion_weights", init_pathway_weights)
+        self.register_buffer(
+            "branch_fusion_weights",
+            torch.tensor(
+                [
+                    float(init_pathway_weights[0] + init_pathway_weights[1]),
+                    float(init_pathway_weights[2] + init_pathway_weights[3]),
+                ],
+                dtype=torch.float32,
+            ),
+        )
 
-    def enabled_branch_names(self):
+    def enabled_branch_names(self) -> List[str]:
         names = []
         if self.use_feature_branch:
             names.append("feature")
@@ -366,35 +407,69 @@ class DualBranchPrototypeMIL(nn.Module):
             names.append("frequency")
         return names
 
+    def enabled_pathway_names(self) -> List[str]:
+        flags = (
+            self.use_feature_bag,
+            self.use_feature_proto,
+            self.use_frequency_bag,
+            self.use_frequency_proto,
+        )
+        return [name for name, enabled in zip(PATHWAY_NAMES, flags) if enabled]
+
+    def _sync_branch_weights(self) -> None:
+        w = self.pathway_fusion_weights
+        self.branch_fusion_weights.copy_(
+            torch.stack((w[0] + w[1], w[2] + w[3]))
+        )
+
     @torch.no_grad()
     def calibrate_fusion_weights(
         self,
-        feature_score: float = float("nan"),
-        frequency_score: float = float("nan"),
-        temperature: float = 0.02,
-        min_weight: float = 0.2,
+        pathway_scores: Optional[Dict[str, float]] = None,
+        *,
+        temperature: Optional[float] = None,
+        min_weight: Optional[float] = None,
     ) -> Tensor:
-        if self.use_feature_branch and not self.use_frequency_branch:
-            calibrated = self.branch_fusion_weights.new_tensor([1.0, 0.0])
-        elif self.use_frequency_branch and not self.use_feature_branch:
-            calibrated = self.branch_fusion_weights.new_tensor([0.0, 1.0])
+        """Calibrate four-pathway linear fusion weights from validation AUCs.
+
+        Computes:
+            w_tilde = softmax(A_val / T_w)
+            w_k = w_min + (1 - M * w_min) * w_tilde_k
+        over the M enabled pathways, guaranteeing w_k >= w_min and sum_k w_k = 1.
+        """
+        temp = self.fusion_temperature if temperature is None else float(temperature)
+        w_min = self.fusion_min_weight if min_weight is None else float(min_weight)
+        enabled = self.enabled_pathway_names()
+        num_enabled = len(enabled)
+        calibrated = torch.zeros_like(self.pathway_fusion_weights)
+
+        if num_enabled == 1:
+            idx = PATHWAY_NAMES.index(enabled[0])
+            calibrated[idx] = 1.0
         else:
-            scores = self.branch_fusion_weights.new_tensor(
-                [feature_score, frequency_score]
-            )
-            if not torch.isfinite(scores).all():
-                calibrated = torch.full_like(scores, 0.5)
+            if pathway_scores is None:
+                raw_scores = [float("nan")] * num_enabled
             else:
-                calibrated = torch.softmax(scores / temperature, dim=0)
-                calibrated = calibrated * (1.0 - 2.0 * min_weight) + min_weight
-        self.branch_fusion_weights.copy_(calibrated)
-        return self.branch_fusion_weights
+                raw_scores = [float(pathway_scores.get(name, float("nan"))) for name in enabled]
+            scores = calibrated.new_tensor(raw_scores)
+            if not torch.isfinite(scores).all():
+                active_weights = torch.full_like(scores, 1.0 / num_enabled)
+            else:
+                effective_min = min(w_min, 1.0 / num_enabled - 1e-6)
+                soft = torch.softmax(scores / temp, dim=0)
+                active_weights = effective_min + (1.0 - num_enabled * effective_min) * soft
+            for name, weight_val in zip(enabled, active_weights):
+                calibrated[PATHWAY_NAMES.index(name)] = weight_val
+
+        self.pathway_fusion_weights.copy_(calibrated)
+        self._sync_branch_weights()
+        return self.pathway_fusion_weights
 
     def forward(
         self,
         x: Tensor,
         batch: Tensor,
-        frequency_x: Tensor = None,
+        frequency_x: Optional[Tensor] = None,
     ) -> Dict[str, object]:
         feature = (
             self.feature_branch(x, batch) if self.use_feature_branch else None
@@ -405,32 +480,34 @@ class DualBranchPrototypeMIL(nn.Module):
                 frequency_x = self.frequency_transform(x)
             frequency = self.frequency_branch(frequency_x, batch)
 
-        feature_weight, frequency_weight = self.branch_fusion_weights
-        if self.use_feature_branch and self.use_frequency_branch:
-            feature_logits = feature["logits"]
-            frequency_logits = frequency["logits"]
-            assert isinstance(feature_logits, Tensor)
-            assert isinstance(frequency_logits, Tensor)
-            final_probs = (
-                feature_weight * torch.softmax(feature_logits, dim=-1)
-                + frequency_weight * torch.softmax(frequency_logits, dim=-1)
-            )
-        elif self.use_feature_branch:
-            feature_logits = feature["logits"]
-            assert isinstance(feature_logits, Tensor)
-            final_probs = torch.softmax(feature_logits, dim=-1)
-        else:
-            frequency_logits = frequency["logits"]
-            assert isinstance(frequency_logits, Tensor)
-            final_probs = torch.softmax(frequency_logits, dim=-1)
-
-        logits = torch.log(final_probs.clamp_min(1e-8))
-        weights = self.branch_fusion_weights.view(1, 2, 1).expand(
-            logits.size(0), 2, self.num_classes
+        pathway_probs = (
+            feature["bag_probs"] if (feature is not None and self.use_feature_bag) else None,
+            feature["proto_probs"] if (feature is not None and self.use_feature_proto) else None,
+            frequency["bag_probs"] if (frequency is not None and self.use_frequency_bag) else None,
+            frequency["proto_probs"] if (frequency is not None and self.use_frequency_proto) else None,
         )
+
+        final_probs: Optional[Tensor] = None
+        w = self.pathway_fusion_weights
+        for idx, probs in enumerate(pathway_probs):
+            if probs is None:
+                continue
+            assert isinstance(probs, Tensor)
+            term = w[idx] * probs
+            final_probs = term if final_probs is None else (final_probs + term)
+
+        assert final_probs is not None
+        logits = torch.log(final_probs.clamp_min(1e-8))
+        batch_size = logits.size(0)
+        branch_weights = self.branch_fusion_weights.view(1, 2, 1).expand(
+            batch_size, 2, self.num_classes
+        )
+        pathway_weights = self.pathway_fusion_weights.view(1, 4).expand(batch_size, 4)
         return {
             "logits": logits,
-            "fusion_weights": weights,
+            "probs": final_probs,
+            "fusion_weights": branch_weights,
+            "pathway_fusion_weights": pathway_weights,
             "feature": feature,
             "frequency": frequency,
         }

@@ -1,4 +1,4 @@
-"""Train and evaluate DualBranchPrototypeMIL."""
+"""Train and evaluate DDP-MIL (DualBranchPrototypeMIL)."""
 
 import argparse
 import json
@@ -21,7 +21,7 @@ from tqdm import tqdm
 
 from config import DATASET_FEATURES, get_dataset_config
 from data import FeatureStore, iterate_bags
-from model import DualBranchPrototypeMIL
+from model import DualBranchPrototypeMIL, PATHWAY_NAMES
 
 
 if hasattr(argparse, "BooleanOptionalAction"):
@@ -80,26 +80,25 @@ def compute_metrics(probabilities: np.ndarray, labels: np.ndarray) -> Dict[str, 
 
 
 def branch_logits(output: Dict[str, object]) -> Dict[str, Tensor]:
-    logits = {"fusion": output["logits"]}
+    logits: Dict[str, Tensor] = {"fusion": output["logits"]}
     assert isinstance(output["logits"], Tensor)
     feature, frequency = output["feature"], output["frequency"]
     if feature is not None:
         assert isinstance(feature, dict)
-        feature_logits, feature_bag = feature["logits"], feature["bag_logits"]
-        assert isinstance(feature_logits, Tensor)
-        logits["feature"] = feature_logits
-        if isinstance(feature_bag, Tensor):
-            logits["feature_bag"] = feature_bag
+        if isinstance(feature.get("logits"), Tensor):
+            logits["feature"] = feature["logits"]
+        if isinstance(feature.get("bag_logits"), Tensor):
+            logits["feature_bag"] = feature["bag_logits"]
+        if isinstance(feature.get("proto_logits"), Tensor):
+            logits["feature_proto"] = feature["proto_logits"]
     if frequency is not None:
         assert isinstance(frequency, dict)
-        frequency_logits, frequency_bag = (
-            frequency["logits"],
-            frequency["bag_logits"],
-        )
-        assert isinstance(frequency_logits, Tensor)
-        logits["frequency"] = frequency_logits
-        if isinstance(frequency_bag, Tensor):
-            logits["frequency_bag"] = frequency_bag
+        if isinstance(frequency.get("logits"), Tensor):
+            logits["frequency"] = frequency["logits"]
+        if isinstance(frequency.get("bag_logits"), Tensor):
+            logits["frequency_bag"] = frequency["bag_logits"]
+        if isinstance(frequency.get("proto_logits"), Tensor):
+            logits["frequency_proto"] = frequency["proto_logits"]
     return logits
 
 
@@ -162,10 +161,12 @@ def evaluate(
         "feature": [],
         "frequency": [],
         "feature_bag": [],
+        "feature_proto": [],
         "frequency_bag": [],
+        "frequency_proto": [],
     }
     true_labels: List[np.ndarray] = []
-    fusion_weights: List[np.ndarray] = []
+    pathway_weights_list: List[np.ndarray] = []
     for data in iterate_bags(
         bags,
         frequency_bags,
@@ -177,10 +178,11 @@ def evaluate(
         output = model(data["x"], data["batch"], data["frequency_x"])
         for name, logits in branch_logits(output).items():
             collected[name].append(torch.softmax(logits, 1).cpu().numpy())
-        weights = output["fusion_weights"]
-        assert isinstance(weights, Tensor)
-        fusion_weights.append(weights.cpu().numpy())
+        p_weights = output["pathway_fusion_weights"]
+        assert isinstance(p_weights, Tensor)
+        pathway_weights_list.append(p_weights.cpu().numpy())
         true_labels.append(data["y"].cpu().numpy())
+
     label_array = np.concatenate(true_labels)
     probabilities = {
         name: np.concatenate(values)
@@ -191,23 +193,35 @@ def evaluate(
         name: compute_metrics(probs, label_array)
         for name, probs in probabilities.items()
     }
-    if calibrate_fusion and "feature" in metrics and "frequency" in metrics:
+
+    if calibrate_fusion:
+        pathway_scores = {
+            name: metrics[name][args.selection_metric]
+            for name in PATHWAY_NAMES
+            if name in metrics
+        }
         calibrated = model.calibrate_fusion_weights(
-            metrics["feature"][args.selection_metric],
-            metrics["frequency"][args.selection_metric],
+            pathway_scores,
+            temperature=args.fusion_temp,
+            min_weight=args.fusion_min_weight,
         ).detach().cpu().numpy()
-        probabilities["fusion"] = (
-            calibrated[0] * probabilities["feature"]
-            + calibrated[1] * probabilities["frequency"]
-        )
+
+        fused_probs = None
+        for idx, name in enumerate(PATHWAY_NAMES):
+            if name not in probabilities:
+                continue
+            term = calibrated[idx] * probabilities[name]
+            fused_probs = term if fused_probs is None else (fused_probs + term)
+        assert fused_probs is not None
+        probabilities["fusion"] = fused_probs
         metrics["fusion"] = compute_metrics(probabilities["fusion"], label_array)
-        fusion_weight_array = np.broadcast_to(
-            calibrated.reshape(1, 2, 1),
-            (len(label_array), 2, probabilities["fusion"].shape[1]),
+        pathway_weight_array = np.broadcast_to(
+            calibrated.reshape(1, 4),
+            (len(label_array), 4),
         ).copy()
     else:
-        fusion_weight_array = np.concatenate(fusion_weights)
-    return metrics, probabilities, label_array, fusion_weight_array
+        pathway_weight_array = np.concatenate(pathway_weights_list)
+    return metrics, probabilities, label_array, pathway_weight_array
 
 
 def resolve_config(args: argparse.Namespace):
@@ -265,6 +279,8 @@ def run_split(args: argparse.Namespace, split_id: int) -> List[Dict[str, object]
         use_frequency_proto=args.use_frequency_proto,
         frequency_representation=args.frequency_representation,
         num_frequency_bands=args.num_frequency_bands,
+        fusion_temperature=args.fusion_temp,
+        fusion_min_weight=args.fusion_min_weight,
     ).to(device)
     optimizer = torch.optim.Adam(
         model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay
@@ -276,26 +292,36 @@ def run_split(args: argparse.Namespace, split_id: int) -> List[Dict[str, object]
     run_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = run_dir / "best.pth"
     best_value, stale_epochs = -float("inf"), 0
+    accum_steps = max(1, int(args.gradient_accumulation))
 
     for epoch in range(args.epochs):
         model.train()
         losses = []
-        batches = iterate_bags(
-            train_bags,
-            train_frequency_bags,
-            train_labels,
-            args.train_batch_size,
-            device,
-            sample_instances=args.train_sample_instances,
+        optimizer.zero_grad()
+        batches = list(
+            iterate_bags(
+                train_bags,
+                train_frequency_bags,
+                train_labels,
+                args.train_batch_size,
+                device,
+                sample_instances=args.train_sample_instances,
+            )
         )
-        for data in tqdm(batches, desc=f"split {split_id} epoch {epoch + 1}", leave=False):
+        num_batches = len(batches)
+        for step, data in enumerate(
+            tqdm(batches, desc=f"split {split_id} epoch {epoch + 1}", leave=False),
+            start=1,
+        ):
             output = model(data["x"], data["batch"], data["frequency_x"])
             loss = total_loss(model, output, data["y"], criterion, args)
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
+            (loss / accum_steps).backward()
             losses.append(loss.item())
+            if step % accum_steps == 0 or step == num_batches:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+                optimizer.step()
+                optimizer.zero_grad()
+
         val_metrics, _, _, _ = evaluate(
             model,
             val_bags,
@@ -326,23 +352,28 @@ def run_split(args: argparse.Namespace, split_id: int) -> List[Dict[str, object]
 
     checkpoint = torch.load(checkpoint_path, map_location=device)
     model.load_state_dict(checkpoint["model"])
-    metrics, probabilities, labels, weights = evaluate(
+    metrics, probabilities, labels, pathway_weights = evaluate(
         model,
         test_bags,
         test_frequency_bags,
         test_labels,
         args,
         device,
+        calibrate_fusion=False,
     )
     prediction_frame = pd.DataFrame(
         {
             "label": labels,
             "fusion_prediction": probabilities["fusion"].argmax(1),
-            "feature_fusion_weight": weights[:, 0, :].mean(axis=1),
-            "frequency_fusion_weight": weights[:, 1, :].mean(axis=1),
+            "feature_bag_fusion_weight": pathway_weights[:, 0],
+            "feature_proto_fusion_weight": pathway_weights[:, 1],
+            "frequency_bag_fusion_weight": pathway_weights[:, 2],
+            "frequency_proto_fusion_weight": pathway_weights[:, 3],
+            "feature_fusion_weight": pathway_weights[:, 0] + pathway_weights[:, 1],
+            "frequency_fusion_weight": pathway_weights[:, 2] + pathway_weights[:, 3],
         }
     )
-    for branch in ("feature", "frequency"):
+    for branch in ("feature", "frequency", *PATHWAY_NAMES):
         if branch in probabilities:
             prediction_frame[f"{branch}_prediction"] = probabilities[branch].argmax(1)
     for branch, probs in probabilities.items():
@@ -376,6 +407,8 @@ def run_split(args: argparse.Namespace, split_id: int) -> List[Dict[str, object]
         "use_frequency_proto": args.use_frequency_proto,
         "frequency_representation": args.frequency_representation,
         "num_frequency_bands": args.num_frequency_bands,
+        "fusion_temp": args.fusion_temp,
+        "fusion_min_weight": args.fusion_min_weight,
     }
     with (run_dir / "config.json").open("w", encoding="utf-8") as file:
         json.dump(model_config, file, indent=2)
@@ -384,7 +417,7 @@ def run_split(args: argparse.Namespace, split_id: int) -> List[Dict[str, object]
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Train and evaluate DualBranchPrototypeMIL on precomputed WSI features."
+        description="Train and evaluate DDP-MIL on precomputed WSI features."
     )
     parser.add_argument("--dataset", choices=DATASET_FEATURES, default="TCGA_RCC")
     parser.add_argument("--feature-name", default=None)
@@ -416,16 +449,16 @@ def parse_args() -> argparse.Namespace:
     paths.add_argument("--input-dim", type=int, default=None)
     paths.add_argument("--num-classes", type=int, default=None)
     paths.add_argument("--num-splits", type=int, default=None)
-    parser.add_argument("--split", type=int, default=-1, help="-1 runs every original split")
+    parser.add_argument("--split", type=int, default=-1, help="-1 runs every configured split")
     parser.add_argument("--stage", default="l3")
     parser.add_argument("--output-dir", type=Path, default=Path("runs"))
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--embed-dim", type=int, default=512)
     parser.add_argument("--attention-dim", type=int, default=128)
-    parser.add_argument("--num-prototypes", type=int, default=16)
+    parser.add_argument("--num-prototypes", type=int, default=8)
     parser.add_argument("--prototype-temperature", type=float, default=0.2)
-    parser.add_argument("--prototype-topk-ratio", type=float, default=0.15)
+    parser.add_argument("--prototype-topk-ratio", type=float, default=0.75)
     parser.add_argument(
         "--use-bag-attention",
         default=True,
@@ -457,10 +490,13 @@ def parse_args() -> argparse.Namespace:
         default="band_magnitude",
     )
     parser.add_argument("--num-frequency-bands", type=int, default=256)
+    parser.add_argument("--fusion-temp", type=float, default=0.01)
+    parser.add_argument("--fusion-min-weight", type=float, default=0.01)
     parser.add_argument("--bag-loss-weight", type=float, default=0.5)
     parser.add_argument("--proto-ce-weight", type=float, default=0.5)
     parser.add_argument("--proto-push-weight", type=float, default=0.05)
     parser.add_argument("--train-batch-size", type=int, default=1)
+    parser.add_argument("--gradient-accumulation", type=int, default=12)
     parser.add_argument("--test-batch-size", type=int, default=1)
     parser.add_argument(
         "--train-sample-instances",
